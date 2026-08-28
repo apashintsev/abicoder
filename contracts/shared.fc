@@ -1,0 +1,133 @@
+
+#include "imports/stdlib.fc";
+#include "./dict_utils.fc";
+
+;; Constants for type definitions (define actual values as needed)
+;; Базовые типы
+const UINT = 1;
+const INT = 2;
+const BYTESF = 3;
+const ADDRESS = 4;
+const BOOL = 5;
+const STRING = 6;
+const BYTESD = 7;
+const TUPLE = 8; ;; 8, 9, 10 пользовательские типы которые юзер должен описывать
+
+;; Модификаторы массива
+const SINGLE = 0;
+const STATICARRAY = 1;
+const DYNAMICARRAY = 2;
+
+;; Маски
+const BASE_TYPE_MASK = 0xFF;            ;; 8 бит для BaseType
+const BASE_TYPE_SIZE_MASK = 0x1FF00;   ;; 9 бит для BaseTypeSize
+const ARRAY_MODIFIER_MASK = 0x60000;   ;; 2 бита для ArrayModifier
+const ARRAY_SIZE_MASK = 0x7FFF80000;   ;; 13 бит для ArraySize
+
+;; Сдвиги
+const BASE_TYPE_SIZE_SHIFT = 8;         ;; Сдвиг для BaseTypeSize
+const ARRAY_MODIFIER_SHIFT = 17;       ;; Сдвиг для ArrayModifier
+const ARRAY_SIZE_SHIFT = 19;           ;; Сдвиг для ArraySize
+
+
+;;converts a cell with dict to a linked list of cells
+cell build_linked_list(int index, cell dataMap) impure {
+    ;; Try to get the current cell at the given index
+    cell currentCell = _not_null(dict_get_int_cell(dataMap, index));
+    if (null?(currentCell)) {
+        ;; No entry at this index; return an empty cell
+        return begin_cell().end_cell();
+    }
+    if ((~ null?(dict_get_int_cell(dataMap, (index + 1))))) {
+        ;; There is a next cell; recursively build the next cell
+        cell nextCell = build_linked_list((index + 1), dataMap);        
+        ;; Create a new cell storing the current cell's data and a reference to the next cell
+        slice currentCellSlice = currentCell.begin_parse();
+        return begin_cell().store_slice(currentCellSlice).store_ref(nextCell).end_cell();
+    } else {
+        ;; Last element in the list; return the current cell
+        return currentCell;
+    }
+}
+
+
+int get_base_type(int flags) impure inline_ref {
+    return flags & BASE_TYPE_MASK;
+}
+
+int get_base_type_size(int flags) impure inline_ref {
+    return (flags & BASE_TYPE_SIZE_MASK) >> BASE_TYPE_SIZE_SHIFT;
+}
+
+int get_array_size(int flags) impure inline_ref {
+    return (flags & ARRAY_SIZE_MASK) >> ARRAY_SIZE_SHIFT;
+}
+
+int get_array_modifier(int flags) impure inline_ref {
+    return (flags & ARRAY_MODIFIER_MASK) >> ARRAY_MODIFIER_SHIFT;
+}
+
+int is_simple_type(int base_type, int array_modifier) impure inline_ref {
+    return ((base_type <= BOOL)) ? ((array_modifier == SINGLE)) : (false);
+}
+
+int is_static_array(int base_type, int array_modifier) impure inline_ref {
+    return ((base_type <= BOOL)) ? ((array_modifier == STATICARRAY)) : (false);
+}
+
+cell get_tuple_types(int typ, cell tuples) impure inline_ref {
+    cell types = null();
+    cell c = dict_get_int_cell(tuples, typ);
+    if ((~ null?(c))) {
+        int idx = 0;
+        cell current = c;
+        while ((~ null?(current))) {
+            slice s = _not_null(current).begin_parse();
+            int refs_count = s.slice_refs();
+            if ((refs_count > 0)) {
+                slice next = s~load_ref().begin_parse();
+                int type_inner = next~load_uint(32); ;; Загружаем тип элемента (8 бит)
+                types~dict_set_int_int(idx, type_inner);
+                idx = idx + 1;
+                current = ((refs_count > 1) ? s~load_ref() : null());
+            } else {
+                current = null();
+            }
+        }
+    }
+    return types;
+}
+
+int check_tuple_is_all_static(cell tuple_types, cell tuples) impure inline_ref {
+    int result = true;
+    var (k, t, has_next) = dict_min_int_int(tuple_types, 257, 257);
+    while (has_next) {
+        int base_type = get_base_type(t);
+        int array_modifier = get_array_modifier(t);
+        if ((base_type >= TUPLE)) {
+            cell sub_types = get_tuple_types(base_type, tuples);
+            result = ( (( (result) ? (check_tuple_is_all_static(sub_types, tuples)) : (false) )) ? ((array_modifier != DYNAMICARRAY)) : (false) );
+        } else {
+            result = ( (result) ? (( (is_simple_type(base_type, array_modifier)) ? (true) : (is_static_array(base_type, array_modifier)) )) : (false) );
+        }
+        (k, t, has_next) = dict_next_int_int(tuple_types, 257, k, 257);
+    }
+    return result;
+}
+
+
+int is_dynamic_single(int base_type, int array_modifier) impure inline_ref {
+    return (( ((base_type == STRING)) ? (true) : ((base_type == BYTESD)) )) ? ((array_modifier == SINGLE)) : (false);
+}
+
+int is_dynamic_array(int base_type, int array_modifier) impure inline_ref {
+    return ((base_type <= BOOL)) ? ((array_modifier == DYNAMICARRAY)) : (false);
+}
+
+int is_dynamic_static_array(int base_type, int array_modifier) impure inline_ref {
+    return (( ((base_type == STRING)) ? (true) : ((base_type == BYTESD)) )) ? ((array_modifier == STATICARRAY)) : (false) ;
+}
+
+int is_dynamic_dynamic_array(int base_type, int array_modifier) impure inline_ref {
+    return(( ((base_type == STRING)) ? (true) : ((base_type == BYTESD)) )) ? ((array_modifier == DYNAMICARRAY)) : (false);
+}

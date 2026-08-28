@@ -1,0 +1,691 @@
+#include "imports/stdlib.fc";
+#include "./encode.fc";
+#include "./decode.fc";
+
+const op::increase = "op::increase"c; ;; create an opcode from string using the "c" prefix, this results in 0x7e8764ef opcode in this case
+
+;; storage variables
+
+;; id is required to be able to create different instances of counters
+;; since addresses in TON depend on the initial state of the contract
+global int ctx_id;
+global int ctx_counter;
+
+;; load_data populates storage variables using stored data
+() load_data() impure {
+    var ds = get_data().begin_parse();
+
+    ctx_id = ds~load_uint(32);
+    ctx_counter = ds~load_uint(32);
+
+    ds.end_parse();
+}
+
+;; save_data stores storage variables as a cell into persistent storage
+() save_data() impure {
+    set_data(
+        begin_cell()
+            .store_uint(ctx_id, 32)
+            .store_uint(ctx_counter, 32)
+            .end_cell()
+    );
+}
+
+;; recv_internal is the main function of the contract and is called when it receives a message from other contracts
+() recv_internal(int my_balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    if (in_msg_body.slice_empty?()) { ;; ignore all empty messages
+        return ();
+    }
+
+    slice cs = in_msg_full.begin_parse();
+    int flags = cs~load_uint(4);
+    if (flags & 1) { ;; ignore all bounced messages
+        return ();
+    }
+
+    load_data(); ;; here we populate the storage variables
+
+    int op = in_msg_body~load_uint(32); ;; by convention, the first 32 bits of incoming message is the op
+    int query_id = in_msg_body~load_uint(64); ;; also by convention, the next 64 bits contain the "query id", although this is not always the case
+
+    if (op == op::increase) {
+        int increase_by = in_msg_body~load_uint(32);
+        ctx_counter += increase_by;
+        save_data();
+        return ();
+    }
+
+    throw(0xffff); ;; if the message contains an op that is not known to this contract, we throw
+}
+
+;; get methods are a means to conveniently read contract data using, for example, HTTP APIs
+;; they are marked with method_id
+;; note that unlike in many other smart contract VMs, get methods cannot be called by other contracts
+
+int get_counter() method_id {
+    load_data();
+    return ctx_counter;
+}
+
+int get_id() method_id {
+    load_data();
+    return ctx_id;
+}
+
+int create_type(int base_type, int base_type_size, int array_modifier, int array_size) impure inline_ref {
+    return (base_type & BASE_TYPE_MASK) |
+            ((base_type_size & 0x1FF) << BASE_TYPE_SIZE_SHIFT) |
+            ((array_modifier & 0x3) << ARRAY_MODIFIER_SHIFT) |
+            ((array_size & 0x1FFF) << ARRAY_SIZE_SHIFT);
+}
+
+int get_view_create_type(int base_type, int base_type_size, int array_modifier, int array_size) method_id {
+    return create_type(base_type, base_type_size, array_modifier, array_size);
+}
+
+int get_view_base_type(int flags) method_id {
+    return get_base_type(flags);
+}
+
+int get_view_base_type_size(int flags) method_id {
+    return get_base_type_size(flags);
+}
+
+int get_view_array_size(int flags) method_id {
+    return get_array_size(flags);
+}
+
+int get_view_array_modifier(int flags) method_id {
+    return get_array_modifier(flags);
+}
+
+cell get_encoded(cell values, cell types, cell tuples) method_id {
+    (cell c, int i) = encode(values,types,tuples);
+    return c;
+}
+
+cell get_decoded(cell data, cell types, cell tuples) method_id {
+    (cell c, cell next) = decode(data,types,tuples);
+    return c;
+}
+;;------------------------------------------------------------------------------------------------------------------
+;;precalculated types concts
+const UINT256 = 65537;
+const BYTES = 7;
+const BYTES1 = 259;
+const UINT8 = 2049;
+const UINT64 = 16385;
+const BOOL = 5;
+const BYTES32 = 8195;
+const DYNAMIC_CHAIN_CONFIG = 262177;
+const DYNAMIC_UINT256_ARRAY = 327681;
+
+const CHAIN_CONFIG_TYPE_ID = 33;
+const CHAIN_CONFIG_UPDATE_TYPE_ID = 34;
+const DEPLOY_TOKEN_DATA_TYPE_ID = 44;
+const DEPLOY_CONNECTOR_DATA_TYPE_ID = 45;
+
+
+
+cell get_view_chain_config_type_description() method_id {
+    return get_chain_config_type_description();
+}
+cell get_view_chain_config_update_type_description() method_id {
+    return get_chain_config_update_type_desc();
+}
+
+
+cell get_chain_config_type_description() inline {
+    return begin_cell()  ;; описание для структуры ChainConfig = (bytes, uint64, uint8, bool)
+       .store_ref(begin_cell().store_uint(BYTES,32).end_cell())
+       .store_ref(
+            begin_cell()
+                .store_ref(begin_cell().store_uint(UINT64,32).end_cell())
+                .store_ref(
+                    begin_cell()
+                        .store_ref(begin_cell().store_uint(UINT8,32).end_cell())
+                        .store_ref(
+                            begin_cell()
+                                .store_ref(begin_cell().store_uint(BOOL,32).end_cell())
+                            .end_cell()
+                        )
+                    .end_cell()
+                )
+            .end_cell())
+    .end_cell();    
+}
+
+cell get_chain_config_update_type_desc() inline {
+    return begin_cell()
+       .store_ref(begin_cell().store_uint(DYNAMIC_UINT256_ARRAY,32).end_cell())
+       .store_ref(
+            begin_cell()
+                .store_ref(begin_cell().store_uint(DYNAMIC_CHAIN_CONFIG,32).end_cell())
+            .end_cell())
+    .end_cell();
+}
+
+slice extract_full_slice(cell c) inline {
+    slice s = c.begin_parse();
+    builder result = begin_cell().store_slice(s);
+    if(s.slice_refs() > 0){
+        result = result.store_slice(s~load_ref().begin_parse());
+    }
+    return result.end_cell().begin_parse();
+}
+
+(int, cell) get_next_uint_item(cell value) inline {
+    var s = value.begin_parse();
+    var refs = s.slice_refs();
+    var next = ((refs > 0) ? s~load_ref() : null());
+    return (s~load_uint(256), next);
+}
+
+(cell, int) tree_to_uint_dict(cell root) impure inline_ref {
+    cell array = null();
+    var (current, next) = get_next_uint_item(root);
+    array~dict_set_uint_uint(256, 0, current, 256);
+    int idx = 1;
+    while ((~ null?(next))) {
+        (current, next) = get_next_uint_item(next);
+        array~dict_set_uint_uint(256, idx, current, 256);
+        idx = idx + 1;
+    }
+    return (array, idx);
+}
+
+
+(cell, int) tree_to_cell_dict(cell root) impure inline_ref {
+    cell array = null();
+    var (current, next) = get_next_item_cell(root);
+    array~dict_set_uint_cell(256, 0, current);
+    int idx = 1;
+    while ((~ null?(next))) {
+        (current, next) = get_next_item_cell(next);
+        array~dict_set_uint_cell(256, idx, current);
+        idx = idx + 1;
+    }
+    return (array, idx);
+}
+
+
+cell test_decode_of_update_configs(cell params) method_id {
+    cell tuples = null();
+
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(CHAIN_CONFIG_UPDATE_TYPE_ID, get_chain_config_update_type_desc());
+
+    cell types = null();
+    types~dict_set_int_int(0, BYTES); ;; _srcSender
+    types~dict_set_int_int(1, UINT256); ;; srcChainId
+    types~dict_set_int_int(2, BYTES); ;; srcToken
+    types~dict_set_int_int(3, CHAIN_CONFIG_UPDATE_TYPE_ID); ;; CHAIN_CONFIG_UPDATE
+
+    (cell decoded, cell n) = decode(params, types, tuples);
+
+    slice src_sender = extract_full_slice(_not_null(dict_get_int_cell(decoded, 0)));
+
+    slice ts = _not_null(dict_get_int_cell(decoded, 1)).begin_parse();
+    int src_chain_id = ts~load_uint(256);
+
+    slice src_token = extract_full_slice(_not_null(dict_get_int_cell(decoded, 2)));
+
+    ts = _not_null(dict_get_int_cell(decoded, 3)).begin_parse();
+    (cell allowed_chain_ids, int allowed_chain_ids_length) = tree_to_uint_dict(ts~load_ref());
+    var next = ts~load_ref().begin_parse();
+    (cell chain_configs, int chain_configs_length) = tree_to_cell_dict(next~load_ref());
+    ;;todo check i and ii to eq
+
+    cell configs = null();
+
+    int i = 0;
+    while(i < allowed_chain_ids_length){
+        var chain_id = dict_get_uint_uint(allowed_chain_ids, 256, i, 256);
+        var cfg = dict_get_uint_cell(chain_configs, 256, i);
+        configs~dict_set_uint_cell(256, chain_id, cfg);
+        i = i + 1;
+    }
+    return configs;
+}
+
+
+;; ниже функции для ончейн енкода чейнконфига
+
+cell build_nested_cell_structure(cell cells, int idx) impure inline_ref {
+    cell current = dict_get_int_cell(cells, idx);
+    cell next = dict_get_int_cell(cells, (idx + 1));
+    if (null?(current)) {
+        return begin_cell().end_cell();
+    }
+    if (null?(next)) {
+         return begin_cell().store_ref(current).end_cell();
+    } else {
+        cell next_cell = build_nested_cell_structure(cells, (idx + 1));
+        return begin_cell().store_ref(current).store_ref(next_cell).end_cell();
+    }
+}
+
+cell build_cell_tree_from_cell_array(cell cells) impure inline_ref {
+    cell current = dict_get_int_cell(cells, 0);
+    cell next = dict_get_int_cell(cells, 1);
+    if (null?(current)) {
+        return begin_cell().end_cell();
+    }
+    if (null?(next)) {
+        return begin_cell().store_ref(current).store_ref(begin_cell().end_cell()).end_cell();
+    } else {
+        cell second_ref_cell = build_nested_cell_structure(cells, 1);
+        return begin_cell().store_ref(current).store_ref(second_ref_cell).end_cell();
+    }
+}
+
+cell split_slice_to_cell_tree(slice s) impure inline_ref {
+    int len = s.slice_bits();
+    if ((len <= 256)) {
+        return begin_cell().store_slice(s~load_bits(len)).end_cell();
+    }
+    slice first = s~load_bits(256);
+    return begin_cell().store_slice(first).store_ref(split_slice_to_cell_tree(s)).end_cell();
+}
+
+cell encode_chain_config(slice peer_address, int min_gas_limit, int decimals, int paused) impure inline_ref {
+    cell peer_address_cell = split_slice_to_cell_tree(peer_address);
+    cell gas_cell = begin_cell().store_uint(min_gas_limit, 256).end_cell();
+    cell dec_cell = begin_cell().store_uint(decimals, 256).end_cell();
+    cell paused_cell = begin_cell().store_uint(paused ? 1 : 0, 256).end_cell();
+    cell cells = null();
+    cells~dict_set_int_cell(0, peer_address_cell);
+    cells~dict_set_int_cell(1, gas_cell);
+    cells~dict_set_int_cell(2, dec_cell);
+    cells~dict_set_int_cell(3, paused_cell);
+    return create_tuple_cell(0, cells);
+}
+
+cell get_view_encode_chain_config(slice peer_address, int min_gas_limit, int decimals, int paused) method_id {
+    return encode_chain_config(peer_address, min_gas_limit, decimals, paused);
+}
+
+
+cell view_chain_config_update_cell(cell new_configs) impure inline_ref {
+    cell temp = null();
+    cell ch_cfg_arr = null();
+    int i = 0;
+    var (key, value, has_next) = dict_min_uint_cell(new_configs, 256);
+    while (has_next) {
+        var s = value.begin_parse();
+        var min_gas_limit = s~load_uint(64);
+        var decimals = s~load_uint(8);
+        var paused = s~load_int(1); ;;bool
+        var peer_address = s;
+        cell encoded = encode_chain_config(peer_address, min_gas_limit, decimals, paused);
+        ch_cfg_arr~dict_set_int_cell(i, encoded);
+        temp~dict_set_int_cell(i, begin_cell().store_uint(key, 256).end_cell());
+        i = i + 1;
+        (key, value, has_next) = dict_next_uint_cell(new_configs, 256, key);
+    }
+    cell chain_ids_dyn_arr = build_linked_list(0, temp);
+    cell ch_cfg_tree = build_cell_tree_from_cell_array(ch_cfg_arr);
+    cell cells = null();
+    cells~dict_set_int_cell(0, chain_ids_dyn_arr);
+    cells~dict_set_int_cell(1, ch_cfg_tree);
+    return create_tuple_cell(0, cells);
+}
+
+cell get_view_chain_config_update_cell(cell new_configs) method_id {
+    return view_chain_config_update_cell(new_configs);
+}
+
+cell encode_new_configs(cell new_configs) impure inline_ref {
+    cell temp = null();
+    cell ch_cfg_arr = null();
+    int i = 0;
+    var (key, value, has_next) = dict_min_uint_cell(new_configs, 256);
+    while (has_next) {
+        var s = value.begin_parse();
+        var min_gas_limit = s~load_uint(64);
+        var decimals = s~load_uint(8);
+        var paused = s~load_int(1); ;;bool
+        var peer_address = s;
+        cell encoded = encode_chain_config(peer_address, min_gas_limit, decimals, paused);
+        ch_cfg_arr~dict_set_int_cell(i, encoded);
+        temp~dict_set_int_cell(i, begin_cell().store_uint(key, 256).end_cell());
+        i = i + 1;
+        (key, value, has_next) = dict_next_uint_cell(new_configs, 256, key);
+    }
+    cell chain_ids_dyn_arr = build_linked_list(0, temp);
+    cell ch_cfg_tree = build_cell_tree_from_cell_array(ch_cfg_arr);
+    cell cells = null();
+    cells~dict_set_int_cell(0, chain_ids_dyn_arr);
+    cells~dict_set_int_cell(1, ch_cfg_tree);
+    cell chain_config_update_cell = create_tuple_cell(0, cells);
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(CHAIN_CONFIG_UPDATE_TYPE_ID, get_chain_config_update_type_desc());
+    cell values = null();
+    cell types = null();
+    values~dict_set_int_cell(0, chain_config_update_cell);
+    types~dict_set_int_int(0, CHAIN_CONFIG_UPDATE_TYPE_ID);
+    var (cell data, int len) = encode(values, types, tuples);
+    return data;
+}
+
+cell get_encode_new_configs(cell new_configs) method_id {
+    return encode_new_configs(new_configs);
+}
+
+cell encode_new_configs_full(slice sender, int chain_id, slice msg_sender, cell new_configs) impure inline_ref {
+    cell temp = null();
+    cell ch_cfg_arr = null();
+    int i = 0;
+    var (key, value, has_next) = dict_min_uint_cell(new_configs, 256);
+    while (has_next) {
+        var s = value.begin_parse();
+        var min_gas_limit = s~load_uint(64);
+        var decimals = s~load_uint(8);
+        var paused = s~load_int(1); ;;bool
+        var peer_address = s;
+        cell encoded = encode_chain_config(peer_address, min_gas_limit, decimals, paused);
+        ch_cfg_arr~dict_set_int_cell(i, encoded);
+        temp~dict_set_int_cell(i, begin_cell().store_uint(key, 256).end_cell());
+        i = i + 1;
+        (key, value, has_next) = dict_next_uint_cell(new_configs, 256, key);
+    }
+    cell chain_ids_dyn_arr = build_linked_list(0, temp);
+    cell ch_cfg_tree = build_cell_tree_from_cell_array(ch_cfg_arr);
+    cell cells = null();
+    cells~dict_set_int_cell(0, chain_ids_dyn_arr);
+    cells~dict_set_int_cell(1, ch_cfg_tree);
+    cell chain_config_update_cell = create_tuple_cell(0, cells);
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(CHAIN_CONFIG_UPDATE_TYPE_ID, get_chain_config_update_type_desc());
+    cell values = null();
+    cell types = null();
+    values~dict_set_int_cell(0, begin_cell().store_slice(sender).end_cell());
+    types~dict_set_int_int(0, BYTES);
+    values~dict_set_int_cell(1, begin_cell().store_uint(chain_id, 256).end_cell());
+    types~dict_set_int_int(1, UINT256);
+    values~dict_set_int_cell(2, begin_cell().store_slice(msg_sender).end_cell());
+    types~dict_set_int_int(2, BYTES);
+    values~dict_set_int_cell(3, chain_config_update_cell);
+    types~dict_set_int_int(3, CHAIN_CONFIG_UPDATE_TYPE_ID);
+    var (cell data, int len) = encode(values, types, tuples);
+    return data;
+}
+
+cell get_encode_new_configs_full(slice sender, int chain_id, slice msg_sender, cell new_configs) method_id {
+    return encode_new_configs_full(sender, chain_id, msg_sender, new_configs);
+}
+
+
+;;Ниже будет код для декода DeployTokenData
+
+cell get_deploy_token_data_type_description() inline {
+        return
+            begin_cell().store_ref(begin_cell().store_uint(BYTES, 32).end_cell()
+            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(STRING, 32).end_cell()
+                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(STRING, 32).end_cell()
+                    ).store_ref(begin_cell().store_ref(begin_cell().store_uint(UINT8, 32).end_cell()
+                        ).store_ref(begin_cell().store_ref(begin_cell().store_uint(UINT256, 32).end_cell()
+                            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(UINT256, 32).end_cell()
+                                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL, 32).end_cell()
+                                    ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL, 32).end_cell()
+                                        ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL, 32).end_cell()
+                                            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL, 32).end_cell()
+                                                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL,
+                                                            32
+                                                        ).end_cell()
+                                                    ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BYTES,
+                                                                32
+                                                            ).end_cell()
+                                                        ).store_ref(begin_cell().store_ref(begin_cell().store_uint(DYNAMIC_UINT256_ARRAY,
+                                                                    32
+                                                                ).end_cell()
+                                                            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(DYNAMIC_CHAIN_CONFIG,
+                                                                        32
+                                                                    ).end_cell()
+                                                                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BYTES32,
+                                                                            32
+                                                                        ).end_cell()
+                                                                    ).end_cell()
+                                                                ).end_cell()
+                                                            ).end_cell()
+                                                        ).end_cell()
+                                                    ).end_cell()
+                                                ).end_cell()
+                                            ).end_cell()
+                                        ).end_cell()
+                                    ).end_cell()
+                                ).end_cell()
+                            ).end_cell()
+                        ).end_cell()
+                    ).end_cell()
+                ).end_cell()
+            ).end_cell();
+    }
+
+cell view_get_deploy_token_data_type_description() method_id {
+    return get_deploy_token_data_type_description();
+}
+
+cell decode_token_dataas_cell(cell data) method_id {
+    cell types = null();
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(DEPLOY_TOKEN_DATA_TYPE_ID, get_deploy_token_data_type_description());
+    types~dict_set_int_int(0, DEPLOY_TOKEN_DATA_TYPE_ID);
+    var (decodedValues, cc) = decode(data, types, tuples);
+    return dict_get_int_cell(decodedValues, 0);
+}
+
+slice cell_tree_to_slice(cell c) impure inline_ref {
+    slice res = c.begin_parse();
+    builder r = begin_cell().store_slice(res~load_bits(res.slice_bits()));
+    if (res.slice_refs() > 0) {
+        r = r.store_slice(cell_tree_to_slice(res~load_ref()));
+    }
+    return r.end_cell().begin_parse();
+}
+
+cell listToMap(cell c) impure inline_ref {
+    cell current = c;
+    cell temp = null();
+    int i = 0;
+    while ((~ null?(current))) {
+        slice t = current.begin_parse();
+        temp~dict_set_uint_uint(256, i, t~load_uint(256), 256);
+        i = i + 1;
+        current = (t.slice_refs() > 0) ? t~load_ref() : null();
+    }
+    return temp;
+}
+
+
+cell decode_chain_config(cell c) impure inline_ref {
+    slice res = c.begin_parse();
+    cell peer_cell = res~load_ref();
+    slice peer_address = cell_tree_to_slice(peer_cell);
+    slice next = res~load_ref().begin_parse();
+    slice s = next~load_ref().begin_parse();
+    int min_gas_limit = s~load_uint(64);
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int decimals = s~load_uint(8);
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int paused = s~load_bool();
+    return begin_cell()
+        .store_uint(min_gas_limit, 64)
+        .store_uint(decimals, 8)
+        .store_bool(paused)
+        .store_slice(peer_address)        
+        .end_cell();
+}
+
+
+cell decodeChainConfigList(cell c) impure inline_ref {
+    cell current = c;
+    cell temp = null();
+    int i = 0;
+    while ((~ null?(current))) {
+        slice t = current.begin_parse();
+        temp~dict_set_uint_cell(256, i, decode_chain_config(t~load_ref()));
+        i = i + 1;
+        current = (t.slice_refs() > 0) ? t~load_ref() : null();
+    }
+    return temp;
+}
+
+(slice, slice, slice, int, int, int, int, int, int, int, int, slice, cell, int) decode_token_dataas(cell data) impure inline_ref {
+    cell types = null();
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(DEPLOY_TOKEN_DATA_TYPE_ID, get_deploy_token_data_type_description());
+    types~dict_set_int_int(0, DEPLOY_TOKEN_DATA_TYPE_ID);
+    var (decodedValues, cc) = decode(data, types, tuples);
+    slice res = dict_get_int_cell(decodedValues, 0).begin_parse();
+    cell owner_cell = res~load_ref();
+    slice owner = cell_tree_to_slice(owner_cell);
+    slice next = res~load_ref().begin_parse();
+    slice name = cell_tree_to_slice(next~load_ref());
+    next = next~load_ref().begin_parse();
+    slice symbol = cell_tree_to_slice(next~load_ref());
+    next = next~load_ref().begin_parse();
+    slice s = next~load_ref().begin_parse();
+    int decimals = s~load_uint(8);
+    next = next~load_ref().begin_parse();
+    slice s = next~load_ref().begin_parse();
+    int initialSupply = s~load_uint(256);
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int mintedAmountToOwner = s~load_uint(256);
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int pureToken = s~load_bool();
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int mintable = s~load_bool();
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int globalBurnable = s~load_bool();
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int onlyRoleBurnable = s~load_bool();
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int feeModule = s~load_bool();
+    next = next~load_ref().begin_parse();
+    slice router = cell_tree_to_slice(next~load_ref());
+    next = next~load_ref().begin_parse();
+
+    cell allowedChainIds = listToMap(next~load_ref());
+    next = next~load_ref().begin_parse();
+    cell chainConfigsM = decodeChainConfigList(next~load_ref());
+    cell chainConfigs = null();
+    var (k, cfg, has_next) = dict_min_uint_cell(chainConfigsM, 256);
+    while (has_next) {
+        slice sc = cfg.begin_parse();
+        var min_gas_limit = sc~load_uint(64);
+        var decimals = sc~load_uint(8);
+        var paused = sc~load_bool();
+        var peer_address = sc;
+        var cc =  begin_cell().store_uint(min_gas_limit, 64)
+            .store_uint(decimals, 8)
+            .store_bool(paused)
+            .store_slice(peer_address)
+            .end_cell();
+        chainConfigs~dict_set_uint_cell(256, dict_get_uint_uint(allowedChainIds, 256, k, 256), cc);
+        (k, cfg, has_next) = dict_next_uint_cell(chainConfigsM, 256, k);
+    }
+
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int salt = s~load_uint(256);
+    return (owner, name, symbol, decimals, initialSupply, mintedAmountToOwner, pureToken, mintable, globalBurnable, onlyRoleBurnable, feeModule, router, chainConfigs, salt);
+}
+
+(slice, slice, slice, int, int, int, int, int, int, int, int, slice, cell, int) decode_token_dataas_view(cell data) method_id {
+    return decode_token_dataas(data);
+}
+
+;; функции ниже для декода деплойконнектордаты
+
+cell get_deploy_connector_data_type_description() inline {
+        return
+            begin_cell().store_ref(begin_cell().store_uint(BYTES, 32).end_cell()
+            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BYTES, 32).end_cell()
+                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BOOL, 32).end_cell()
+                    ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BYTES, 32).end_cell()
+                        ).store_ref(begin_cell().store_ref(begin_cell().store_uint(DYNAMIC_UINT256_ARRAY, 32).end_cell()
+                            ).store_ref(begin_cell().store_ref(begin_cell().store_uint(DYNAMIC_CHAIN_CONFIG, 32).end_cell()
+                                ).store_ref(begin_cell().store_ref(begin_cell().store_uint(BYTES32, 32).end_cell()).end_cell()
+                                ).end_cell()
+                            ).end_cell()
+                        ).end_cell()
+                    ).end_cell()
+                ).end_cell()
+            ).end_cell();
+    }
+
+cell view_get_deploy_connector_data_type_description() method_id {
+    return get_deploy_connector_data_type_description();
+}
+
+cell decode_connector_dataas_cell(cell data) method_id {
+    cell types = null();
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(DEPLOY_CONNECTOR_DATA_TYPE_ID, get_deploy_connector_data_type_description());
+    types~dict_set_int_int(0, DEPLOY_CONNECTOR_DATA_TYPE_ID);
+    var (decodedValues, cc) = decode(data, types, tuples);
+    return dict_get_int_cell(decodedValues, 0);
+}
+
+(slice, slice, int, slice, cell, int) decode_connector_dataas(cell data) impure inline_ref {
+    cell types = null();
+    cell tuples = null();
+    tuples~dict_set_int_cell(CHAIN_CONFIG_TYPE_ID, get_chain_config_type_description());
+    tuples~dict_set_int_cell(DEPLOY_CONNECTOR_DATA_TYPE_ID, get_deploy_connector_data_type_description());
+    types~dict_set_int_int(0, DEPLOY_CONNECTOR_DATA_TYPE_ID);
+    var (decodedValues, cc) = decode(data, types, tuples);
+    slice res = dict_get_int_cell(decodedValues, 0).begin_parse();
+    cell owner_cell = res~load_ref();
+    slice owner = cell_tree_to_slice(owner_cell);
+    slice next = res~load_ref().begin_parse();
+    slice underlying_token = cell_tree_to_slice(next~load_ref());
+    next = next~load_ref().begin_parse();
+    slice s = next~load_ref().begin_parse();
+    int feeModule = s~load_bool();
+    next = next~load_ref().begin_parse();
+    slice router = cell_tree_to_slice(next~load_ref());
+    next = next~load_ref().begin_parse();
+
+    cell allowedChainIds = listToMap(next~load_ref());
+    next = next~load_ref().begin_parse();
+    cell chainConfigsM = decodeChainConfigList(next~load_ref());
+    cell chainConfigs = null();
+    var (k, cfg, has_next) = dict_min_uint_cell(chainConfigsM, 256);
+    while (has_next) {
+        slice sc = cfg.begin_parse();
+        var min_gas_limit = sc~load_uint(64);
+        var decimals = sc~load_uint(8);
+        var paused = sc~load_bool();
+        var peer_address = sc;
+        var cc =  begin_cell().store_uint(min_gas_limit, 64)
+            .store_uint(decimals, 8)
+            .store_bool(paused)
+            .store_slice(peer_address)
+            .end_cell();
+        chainConfigs~dict_set_uint_cell(256, dict_get_uint_uint(allowedChainIds, 256, k, 256), cc);
+        (k, cfg, has_next) = dict_next_uint_cell(chainConfigsM, 256, k);
+    }
+
+    next = next~load_ref().begin_parse();
+    s = next~load_ref().begin_parse();
+    int salt = s~load_uint(256);
+    return (owner, underlying_token, feeModule, router, chainConfigs, salt);
+}
+
+(slice, slice, int, slice, cell, int) decode_connector_dataas_view(cell data) method_id {
+    return decode_connector_dataas(data);
+}

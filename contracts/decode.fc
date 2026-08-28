@@ -1,0 +1,254 @@
+#include "imports/stdlib.fc";
+#include "./dict_utils.fc";
+#include "./shared.fc";
+
+;; decode of simple types
+(cell) decode_fixed(slice s, int base_type, int type_size) impure inline_ref {
+    if (( ((base_type == UINT)) ? (true) : ((base_type == INT)) )) {
+        s~skip_bits((256 - type_size));
+        int v = s~load_uint(type_size);
+        return begin_cell().store_uint(v, type_size).end_cell();
+    } elseif ((base_type == ADDRESS)) {
+        s~skip_bits(96);
+        int addr_val = s~load_uint(160);
+        return begin_cell().store_uint(addr_val,160).end_cell();
+    } elseif ((base_type == BYTESF)) {
+        int bytes = s~load_uint((8 * type_size));
+        return begin_cell().store_uint(bytes, (8 * type_size)).end_cell();
+    }
+    int bool_val = s~load_uint(256);
+    int boolValue = (bool_val != 0);
+    return begin_cell().store_int(boolValue, 1).end_cell();
+}
+
+;; converts dict to linked list tree of cells
+(cell) encode_32_bytes_array_map(cell m) impure inline_ref {
+    cell temp = null();
+    int tempMapIndex = 0;
+    int item = dict_get_int_int(m,tempMapIndex);
+    while ((~ null?(item))) {
+        temp~dict_set_int_cell(tempMapIndex, begin_cell().store_uint(item, 256).end_cell());
+        tempMapIndex = tempMapIndex + 1;
+        item = dict_get_int_int(m,tempMapIndex);
+    }
+    return build_linked_list(0,temp);
+}
+
+;;converts linked list cell tree to dict cell
+(cell, cell) decode_static_array(cell root, int arrayLength) impure inline_ref {
+    int totalItemsRead = 0;
+    cell currentCell = root;
+    cell temp = null();
+    while (( ((totalItemsRead < arrayLength)) ? ((~ null?(currentCell))) : (false) )) {
+        slice s = _not_null(currentCell).begin_parse();
+        temp~dict_set_int_int(totalItemsRead, s~load_uint(256));
+        totalItemsRead = totalItemsRead + 1;
+        currentCell = null();
+        if(s.slice_refs() > 0){
+            currentCell = s~load_ref();
+        }
+    }
+    return (encode_32_bytes_array_map(temp),currentCell);
+}
+
+;;decoding strings and bytes, as well as dynamic arrays of simple types
+(cell, cell) decode_string_or_bytes(cell c) impure inline_ref {
+    ;;the first element here is the length of the array, so it should be skipped and only the data should be returned
+    ;;and if it is a string or bytes, then the length is in bytes, and if simple types, then in slots
+    slice s = c.begin_parse();
+    int length = s~load_uint(256);
+    int lengthInSlots = ((length / 32) + 1);
+    int totalBitsToRead = (length * 8); ;; total bits count that we must read
+    int bitsRead = 0; ;; allready readed bits
+    int totalItemsRead = 0;
+    cell currentCell = s~load_ref();
+    cell temp = null();
+    int bytesReaded = 0;
+    while (( (( ((totalItemsRead < lengthInSlots)) ? ((~ null?(currentCell))) : (false) )) ? (((totalBitsToRead - bitsRead) > 0)) : (false) )) {
+    ;;while (( ((totalItemsRead < lengthInSlots)) ? ((~ null?(currentCell))) : (false) )) {
+        s = _not_null(currentCell).begin_parse();
+        ;;here in the last cell there may be extra zeros, which will be interpreted as spaces
+        int bitsAvailable = s.slice_bits();
+        int bitsToRead = min(bitsAvailable, (totalBitsToRead - bitsRead));
+        temp~dict_set_int_cell(totalItemsRead, begin_cell().store_slice(s~load_bits(bitsToRead)).end_cell());
+        totalItemsRead = totalItemsRead + 1;
+        bitsRead = bitsRead + bitsToRead;
+        currentCell = null();
+        if(s.slice_refs() > 0){
+            currentCell = s~load_ref();
+        }
+    }
+    return (build_linked_list(0,temp), currentCell);
+}
+
+;;decoding dynamic arrays of dynamic types
+(cell, cell) decode_dynamic_array_of_dynamic(cell c) impure inline_ref {
+    ;;for dynamics here first comes the number of elements in arrays (bytes or strings) then come the offsets to each array
+    cell currentCell = c;
+    slice s = _not_null(currentCell).begin_parse();
+    int length = s~load_uint(256);      
+    ;;now we skip the required number of offsets and put the pointer to the cell of the beginning of the first array
+    int i = 0;
+    while (( ((i <= length)) ? ((~ null?(currentCell))) : (false) )) {
+        slice s = currentCell.begin_parse();
+        currentCell = s~load_ref();
+        i = i + 1;
+    }
+    cell elements = null();
+    i = 0;
+    ;;now we read the elements of each one keeping them in temp
+    while (( ((i < length)) ? ((~ null?(currentCell))) : (false) )) {
+        var (rootItem, nextCell) = decode_string_or_bytes(currentCell);
+        elements~dict_set_int_cell(i, rootItem);
+        currentCell = nextCell;
+        i = i + 1;
+    }
+    return (build_linked_list(0,elements), currentCell);
+}
+
+(cell) create_tuple_cell(int index, cell data_map) impure inline_ref {
+    if (null?(dict_get_int_cell(data_map, index))) {
+        return begin_cell().end_cell();
+    }
+    builder root = begin_cell().store_ref(_not_null(dict_get_int_cell(data_map, index)));
+    if ((~ null?(dict_get_int_cell(data_map, (index + 1))))) {
+        root = root.store_ref(create_tuple_cell((index + 1),data_map));
+    }
+    return root.end_cell();
+}
+
+
+(cell, cell) decode(cell data, cell types, cell tuples) {
+    cell decodedValues = null();
+    cell cc = data;
+    int decodedIndex = 0;
+    cell tails = null();
+    int tailsIndex = 0;
+    ;;the number of types matches the number of heads, so let's go through them
+    var (i_heads, typ, has_next) = dict_min_int_int(types, 257, 257);
+    while (has_next) {
+        int base_type = get_base_type(typ);
+        int array_modifier = get_array_modifier(typ);
+        if (( (is_simple_type(base_type, array_modifier)) ? (true) : (is_static_array(base_type, array_modifier)) )) {
+            if (is_simple_type(base_type, array_modifier)) {
+                slice s = _not_null(cc).begin_parse();
+                int type_size = get_base_type_size(typ);
+                cell value = decode_fixed(s, base_type, type_size);
+                decodedValues~dict_set_int_cell(decodedIndex, value);
+                if (s.slice_refs() > 0) {
+                    cc = s~load_ref();
+                }
+            } else {
+                int array_size = get_array_size(typ);
+                var (rootItem, nextCell) = decode_static_array(_not_null(cc), array_size);
+                decodedValues~dict_set_int_cell(decodedIndex, rootItem);
+                cc = nextCell;
+            }
+        } elseif (( ((base_type >= TUPLE)) ? (( ((array_modifier == SINGLE)) ? (true) : ((array_modifier == STATICARRAY)) )) : (false) )) {
+            cell sub_types = get_tuple_types(base_type, tuples);
+            int is_all_static = check_tuple_is_all_static(sub_types, tuples);            
+            if(is_all_static){
+                if(array_modifier == SINGLE){
+                    var (items, next_cell) = decode(_not_null(cc), sub_types, tuples);
+                    cell tuple_cell = create_tuple_cell(0, items);
+                    decodedValues~dict_set_int_cell(decodedIndex, tuple_cell);
+                    cc = next_cell;
+                } else { ;;staticarray
+                    int array_size = get_array_size(typ);
+                    cell items = null();
+                    int i = 0;
+                    while (( ((i < array_size)) ? ((~ null?(cc))) : (false) )) {
+                        var (items_decoded, next_cell) = decode(cc, sub_types, tuples);
+                        cell tuple_cell = create_tuple_cell(0, items_decoded);
+                        items~dict_set_int_cell(i, begin_cell().store_ref(tuple_cell).end_cell());
+                        cc = next_cell;
+                        i = i + 1;
+                    }
+                    cell arrayCell = build_linked_list(0, items);
+                    decodedValues~dict_set_int_cell(decodedIndex, arrayCell);
+                }
+            } else { ;; with dynamic types
+                tails~dict_set_int_int(tailsIndex, decodedIndex);
+                tailsIndex = tailsIndex + 1;
+                slice s = _not_null(cc).begin_parse();
+                if (s.slice_refs() > 0) {
+                    cc = s~load_ref();
+                }
+            }
+        } else {
+            ;;if it is a complex type and its tail is at the end, then we will put it off for later, temporarily putting its index in temp
+            tails~dict_set_int_int(tailsIndex, decodedIndex);
+            tailsIndex = tailsIndex + 1;
+            slice s = _not_null(cc).begin_parse();
+            if (s.slice_refs() > 0) {
+                cc = s~load_ref();
+            }
+        }
+        decodedIndex = decodedIndex + 1;
+        (i_heads, typ, has_next) = dict_next_int_int(types, 257, i_heads, 257);
+    }
+
+    ;;now we going through dynamics
+    var (tail_item, decoded_idx, has_next_item) = dict_min_int_int(tails, 257, 257);
+    while (has_next_item) {
+        typ = _not_null(dict_get_int_int(types, decoded_idx));
+        int base_type = get_base_type(typ);
+        int array_modifier = get_array_modifier(typ);
+        if (is_dynamic_single(base_type, array_modifier)) {
+            var (root_item, next_cell) = decode_string_or_bytes(_not_null(cc));
+            decodedValues~dict_set_int_cell(decoded_idx, root_item);
+            cc = next_cell;
+        } elseif (is_dynamic_array(base_type, array_modifier)) {
+            slice s = _not_null(cc).begin_parse();
+            int length = s~load_uint(256);
+            var (root_item, next_cell) = decode_static_array(s~load_ref(), length);
+            decodedValues~dict_set_int_cell(decoded_idx, root_item);
+            cc = next_cell;
+        } elseif (is_dynamic_dynamic_array(base_type, array_modifier)) {
+            var (root_item, next_cell) = decode_dynamic_array_of_dynamic(_not_null(cc));
+            decodedValues~dict_set_int_cell(decoded_idx, root_item);
+            cc = next_cell;
+        } elseif ((base_type >= TUPLE)) {
+            cell sub_types = get_tuple_types(base_type, tuples); 
+            int is_all_static = check_tuple_is_all_static(sub_types, tuples);
+            if(array_modifier == SINGLE){
+                var (items, next_cell) = decode(_not_null(cc), sub_types, tuples);
+                cell tuple_cell = create_tuple_cell(0, items);
+                decodedValues~dict_set_int_cell(decoded_idx, tuple_cell);
+                cc = next_cell;
+            } else {
+                slice s = _not_null(cc).begin_parse();
+                int length = ((array_modifier == DYNAMICARRAY) ? s~load_uint(256) : get_array_size(typ));           
+                cell current_cell = cc;
+                int i = 0;
+                cell items = null();
+                int skipCount = length;
+                if ((array_modifier == DYNAMICARRAY)) {
+                    skipCount = skipCount + 1;
+                }         
+                if ((~ is_all_static)) {
+                    while (( ((i < skipCount)) ? ((~ null?(current_cell))) : (false) )) {
+                        slice s = current_cell.begin_parse();
+                        current_cell = ((s.slice_refs() > 0) ? s~load_ref() : null());
+                        i = i + 1;
+                    }
+                }       
+
+                i = 0;
+                while (( ((i < length)) ? ((~ null?(current_cell))) : (false) )) { 
+                    var (items_decoded, next_cell) = decode(current_cell, sub_types, tuples);
+                    cell elementCell = create_tuple_cell(0, items_decoded);
+                    items~dict_set_int_cell(i, begin_cell().store_ref(elementCell).end_cell());
+                    current_cell = next_cell;
+                    i = i + 1;
+                }
+                cell arrayCell = build_linked_list(0, items);
+                decodedValues~dict_set_int_cell(decoded_idx, arrayCell);
+                cc = current_cell;
+            }
+        }
+        (tail_item, decoded_idx, has_next_item) = dict_next_int_int(tails, 257, tail_item, 257);
+    }
+
+    return (decodedValues, cc);
+}

@@ -1,0 +1,148 @@
+#include "imports/stdlib.fc";
+
+cell dict_get_int_cell(cell d, int k) inline {
+    var (r, ok) = idict_get_ref?(d, 257, k);
+    if (ok) {
+        return r;
+    } else {
+        return null();
+    }
+}
+
+int dict_get_int_int(cell d, int k) inline {
+    var (r, ok) = idict_get?(d, 257, k);
+    if (ok) {
+        return r~load_int(257);
+    } else {
+        return null();
+    }
+}
+forall X -> X _not_null(X x) impure inline {
+    throw_if(128, null?(x)); return x;
+}
+
+(cell, ()) dict_set_int_cell(cell d, int k, cell v) inline {
+    if (null?(v)) {
+        var (r, ok) = idict_delete?(d, 257, k);
+        return (r, ());
+    } else {
+        return (idict_set_ref(d, 257, k, v), ());
+    }
+}
+
+(cell, ()) dict_set_int_int(cell d, int k, int v) inline {
+    if (null?(v)) {
+        var (r, ok) = idict_delete?(d, 257, k);
+        return (r, ());
+    } else {
+        return (idict_set_builder(d, 257, k, begin_cell().store_int(v, 257)), ());
+    }
+}
+
+(int, int, int) dict_min_int_int(cell d, int kl, int vl) inline {
+    var (key, value, flag) = idict_get_min?(d, kl);
+    if (flag) {
+        return (key, value~load_int(vl), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, int, int) dict_next_int_int(cell d, int kl, int pivot, int vl) inline {
+    var (key, value, flag) = idict_get_next?(d, kl, pivot);
+    if (flag) {
+        return (key, value~load_int(vl), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, cell, int) dict_min_int_cell(cell d, int kl) inline {
+    var (key, value, flag) = idict_get_min_ref?(d, kl);
+    if (flag) {
+        return (key, value, flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, cell, int) dict_next_int_cell(cell d, int kl, int pivot) inline {
+    var (key, value, flag) = idict_get_next?(d, kl, pivot);
+    if (flag) {
+        return (key, value~load_ref(), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, int, int) dict_min_uint_uint(cell d, int kl, int vl) inline {
+    var (key, value, flag) = udict_get_min?(d, kl);
+    if (flag) {
+        return (key, value~load_uint(vl), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, int, int) dict_next_uint_uint(cell d, int kl, int pivot, int vl) inline {
+    var (key, value, flag) = udict_get_next?(d, kl, pivot);
+    if (flag) {
+        return (key, value~load_uint(vl), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+cell dict_get_uint_cell(cell d, int kl, int k) inline {
+    var (r, ok) = udict_get_ref?(d, kl, k);
+    if (ok) {
+        return r;
+    } else {
+        return null();
+    }
+}
+
+(cell, ()) dict_set_uint_cell(cell d, int kl, int k, cell v) inline {
+    if (null?(v)) {
+        var (r, ok) = udict_delete?(d, kl, k);
+        return (r, ());
+    } else {
+        return (udict_set_ref(d, kl, k, v), ());
+    }
+}
+
+(cell, ()) dict_set_uint_uint(cell d, int kl, int k, int v, int vl) inline {
+    if (null?(v)) {
+        var (r, ok) = udict_delete?(d, kl, k);
+        return (r, ());
+    } else {
+        return (udict_set_builder(d, kl, k, begin_cell().store_uint(v, vl)), ());
+    }
+}
+
+int dict_get_uint_uint(cell d, int kl, int k, int vl) inline {
+    var (r, ok) = udict_get?(d, kl, k);
+    if (ok) {
+        return r~load_uint(vl);
+    } else {
+        return null();
+    }
+}
+
+(int, cell, int) dict_min_uint_cell(cell d, int kl) inline {
+    var (key, value, flag) = udict_get_min_ref?(d, kl);
+    if (flag) {
+        return (key, value, flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}
+
+(int, cell, int) dict_next_uint_cell(cell d, int kl, int pivot) inline {
+    var (key, value, flag) = udict_get_next?(d, kl, pivot);
+    if (flag) {
+        return (key, value~load_ref(), flag);
+    } else {
+        return (null(), null(), flag);
+    }
+}

@@ -1,0 +1,407 @@
+#include "imports/stdlib.fc";
+#include "./dict_utils.fc";
+#include "./shared.fc";
+
+
+cell pad_value(cell value) impure inline_ref {
+    int len = value.begin_parse().slice_bits();
+    if ((len < 256)) {
+        value = begin_cell().store_slice(value.begin_parse().preload_bits(len)).store_uint(0,256 - len).end_cell();
+    }
+    return value;
+}
+
+;;helper function to store slice as cell
+cell store_slice_cell(slice s) inline {
+    return begin_cell().store_slice(s~load_bits(s.slice_bits())).end_cell();
+}
+
+;;this function should go through all the cells and add subcells if there are any
+cell prepare_linked_list(cell dataMap) {
+    cell temp = null();
+    int tempMapIndex = 0;
+    int length = 0;
+    cell value = dict_get_int_cell(dataMap,length);
+    while ((~ null?(value))) {
+        slice s = value.begin_parse();
+        if (s.slice_refs() == 0) {;;there are no links, just add a cell
+            temp~dict_set_int_cell(tempMapIndex, store_slice_cell(s));
+            tempMapIndex = tempMapIndex + 1;
+        } else { ;;there are links, let's go deeper and add everything
+            cell current = value;
+            while ((~ null?(current))) {
+                slice data = _not_null(current).begin_parse();
+                temp~dict_set_int_cell(tempMapIndex, store_slice_cell(data));
+                current = null();
+                if(data.slice_refs() > 0){
+                    current = data~load_ref();
+                }
+                tempMapIndex = (tempMapIndex + 1);
+            }
+        }
+        length = length + 1;
+        value = dict_get_int_cell(dataMap,length);
+    }
+    return temp;
+}
+
+
+
+;; since we have a tree of cells where each cell is a 256-bit slot, we simply count the number of cells
+int count_fixed_array(cell value) {
+    slice s = value.begin_parse();
+    int length = 1;
+    while ((s.slice_refs() > 0)) {
+        s = s~load_ref().begin_parse();
+        length = length + 1;
+    }
+    return length;
+}
+
+;; encoding of the offset into a cell
+cell encode_offset(int offset) {
+    return begin_cell().store_uint(offset, 256).end_cell();
+}
+
+(cell, int) encode_string_or_bytes(cell value) inline {
+    ;;we go through the entire tree of cells and form a dict with cells divided into slots (256 bit).
+    ;;if the current cell does not have enough bits to fill the slot, then we take them from the next cell
+    ;;if there is no next cell, then we add zeros
+    cell temp = null();
+    int tempMapIndex = 1; ;;then in 0 we put the length in bytes
+    int dataLengthInBits = 0; 
+    slice dataSlice = value.begin_parse();
+    slice bitsBuffer = null();
+    while ((~ null?(dataSlice))) {
+        slice ts = _not_null(dataSlice);
+        dataLengthInBits = (dataLengthInBits + ts.slice_bits());
+        while ((ts.slice_bits() > 0)) {
+            builder c = begin_cell();
+            if (( ((~ null?(bitsBuffer))) ? ((ts.slice_bits() > 0)) : (false) )) {
+                int dataBits = ts.slice_bits();
+                int bufBits = _not_null(bitsBuffer).slice_bits();
+                if ((dataBits >= 256)) {
+                    c = c.store_slice(_not_null(bitsBuffer)).store_slice(ts~load_bits((256 - bufBits)));
+                } else { ;;if it's the last cell, then you need to fill it with zeros
+                    slice dat = ts~load_bits(dataBits);
+                    int zeroBitsCount = ((256 - dataBits) - bufBits);
+                    if (((dataBits % 2) > 0)) {;;but if the number of bits is not even, then you need to add 1 bit unit
+                        c = c.store_slice(_not_null(bitsBuffer)).store_slice(dat).store_uint(1,1).store_uint(0, (zeroBitsCount - 1));
+                    } else {
+                        c = c.store_slice(_not_null(bitsBuffer)).store_slice(dat).store_uint(0, zeroBitsCount);  
+                    }
+                }
+                bitsBuffer = null();
+            } else {
+                if ((ts.slice_bits() >= 256)) {
+                    c = c.store_slice(ts~load_bits(256));
+                } else {;;if it's the last cell, then you need to fill it with zeros
+                    if ((ts.slice_refs() == 0)) {
+                        int dataBits = ts.slice_bits();
+                        slice dat = ts~load_bits(dataBits);
+                        int zeroBitsCount = (256 - dataBits);
+                        if (((dataBits % 2) > 0)) {;;but if the number of bits is not even, then you need to add 1 bit unit
+                            c = c.store_slice(dat).store_uint(1,1).store_uint(0, (zeroBitsCount - 1));
+                        } else {
+                            c = c.store_slice(dat).store_uint(0, zeroBitsCount);  
+                        }
+                    } else { ;;if not the last one, then we write the bits to the buffer
+                        bitsBuffer = ts~load_bits(ts.slice_bits());
+                    }
+                }
+            }
+            temp~dict_set_int_cell(tempMapIndex, c.end_cell());
+            tempMapIndex = tempMapIndex + 1;
+        }
+        dataSlice = null();    
+        if (ts.slice_refs() > 0) {
+            dataSlice = ts~load_ref().begin_parse();
+        }
+    }
+    ;;now we'll insert the length in bytes at the very beginning
+    ;;add it to full bytes if necessary
+    if (((dataLengthInBits % 8) > 0)) {
+        dataLengthInBits = (dataLengthInBits + (8 - (dataLengthInBits % 8)));
+    }
+    var ss = begin_cell().store_uint((dataLengthInBits / 8), 256).end_cell();
+    temp~dict_set_int_cell(0, begin_cell().store_uint((dataLengthInBits / 8), 256).end_cell());
+    int notFullSlotBits = (dataLengthInBits % 256);
+    int zerosCount = ((notFullSlotBits > 0) ? (256 - notFullSlotBits) : 0);
+    int totalBits = (dataLengthInBits + zerosCount);
+    int sizeInBytes = (totalBits / 8);
+    cell ll = build_linked_list(0, temp);
+    return (ll, (sizeInBytes + 32)); ;; data slots size + 32 bytes size of slot with length
+}
+
+;;dynamic array is a tree of cells obtained as a result of encode32BytesArrayMap, i.e. even in slots
+(cell, int) encode_dynamic_array(cell value) inline {
+    ;;since we are already expecting a tree of cells where each cell contains 256 bits, we just need to count them and attach the length at the beginning
+    slice dataSlice = value.begin_parse();
+    int dataLength = dataSlice.slice_bits();
+    while ((dataSlice.slice_refs() > 0)) {
+        dataSlice = dataSlice~load_ref().begin_parse();
+        dataLength = dataLength + dataSlice.slice_bits();
+    }
+    int sizeInBytes = (dataLength / 8);
+    var ret = begin_cell().store_uint(sizeInBytes / 32, 256).store_ref(value);
+    return (ret.end_cell(),sizeInBytes + 32); ;; data slots size + 32 bytes size of slot with length
+}
+
+;;gets next item of linked list cell tree
+(cell, cell) get_next_item_cell(cell value) inline {
+    var s = value.begin_parse();
+    var refs = s.slice_refs();
+    var curr = s~load_ref();
+    var next = ((refs > 1) ? s~load_ref() : null());
+    return (curr, next);
+}
+
+;;converts tree of cells (linked list) to dict
+(cell, int) get_array_of_items(cell value) impure inline_ref {
+    cell array = null();
+    int idx = 0;
+    var (currentItem, nextItem) = get_next_item_cell(value);
+    array~dict_set_int_cell(idx, currentItem);
+    idx = idx + 1;
+    while ((~ null?(nextItem))) {
+        (currentItem, nextItem) = get_next_item_cell(_not_null(nextItem));
+        array~dict_set_int_cell(idx, currentItem);
+        idx = idx + 1;
+    }
+    return (array, idx);
+}
+
+
+
+(cell, int) encode_dynamic_string_or_bytes_array(cell arrayCell) {
+    ;;first, we collect all the elements (the second links in the cells will be links to the cells with the next elements)
+    var (items, length) = get_array_of_items(arrayCell);
+    cell heads = null();
+    cell tails = null();
+    int innerOffset = (32 * length);
+    int i_heads = 0;
+    int i_d = 0;
+    heads~dict_set_int_cell(i_heads, encode_offset(length)); ;;store array items count
+    i_heads = i_heads + 1;
+    cell value = dict_get_int_cell(items,i_d);
+
+    while ((~ null?(value))) {
+        heads~dict_set_int_cell(i_heads, encode_offset(innerOffset));
+        var (resData, resSize) = encode_string_or_bytes(value);
+        tails~dict_set_int_cell(i_d, resData); ;; store dynamic cell
+        innerOffset = (innerOffset + resSize);
+        i_heads = i_heads + 1;
+        i_d = i_d + 1;
+        value = dict_get_int_cell(items,i_d);
+    }
+
+    ;; Append tails to heads
+    cell tailsPlainList = prepare_linked_list(tails);
+
+    int tailIdx = 0;
+    cell tail = dict_get_int_cell(tailsPlainList,tailIdx);
+    while ((~ null?(tail))) {
+        heads~dict_set_int_cell(i_heads, tail);
+        i_heads = i_heads + 1;
+        tailIdx = tailIdx + 1;
+        tail = dict_get_int_cell(tailsPlainList,tailIdx);
+    }
+    cell allTree = build_linked_list(0, heads);
+    return (allTree, (innerOffset + 32));
+}
+
+cell get_tuple_values(cell value) impure inline_ref {
+    cell tuple_values = null();
+    int idx = 0;
+    cell current = value;
+    while ((~ null?(current))) {
+        slice s = _not_null(current).begin_parse();
+        int refs_count = s.slice_refs();
+        if ((refs_count > 0)) {
+            cell data = begin_cell().store_ref(s~load_ref()).end_cell();
+            var (items, length) = get_array_of_items(data);
+            cell currentTree = build_linked_list(0, items);
+            tuple_values~dict_set_int_cell(idx, currentTree);
+            idx = idx + 1;
+            current = ((refs_count > 1) ? s~load_ref() : null());
+        } else {
+            current = null();
+        }
+    }
+    return tuple_values;
+}
+
+
+(cell, int) encode(cell values, cell types, cell tuples) impure inline_ref {
+    ;; Compute length   
+    int length = 0;
+    while ((~ null?(dict_get_int_cell(values,length)))) {
+        length = length + 1;
+    }
+    ;; Initialize heads and tails dictionaries
+    cell heads = null();
+    cell tails = null();
+    int dynamic_data_offset = (32 * length);
+
+    int i_heads = 0;
+    int i_tails = 0;
+
+    while (( ((~ null?(dict_get_int_cell(values, i_heads)))) ? ((~ null?(dict_get_int_int(types, i_heads)))) : (false) )) {
+        int typ = _not_null(dict_get_int_int(types, i_heads));
+        int base_type = get_base_type(typ);
+        int array_modifier = get_array_modifier(typ);
+        cell value = _not_null(dict_get_int_cell(values, i_heads));
+        if (is_simple_type(base_type, array_modifier)) {
+            heads~dict_set_int_cell(i_heads, pad_value(value));
+        } elseif (is_static_array(base_type, array_modifier)) {
+            int count = count_fixed_array(value);
+            heads~dict_set_int_cell(i_heads, value);
+            dynamic_data_offset = (dynamic_data_offset + (count * 32));
+        } elseif ((base_type >= TUPLE)) {
+            if ((array_modifier == DYNAMICARRAY)) {
+                var (items, length) = get_array_of_items(value);
+                cell tuple_types = get_tuple_types(base_type, tuples);
+                int is_all_static = check_tuple_is_all_static(tuple_types, tuples);
+                heads~dict_set_int_cell(i_heads, encode_offset(dynamic_data_offset));
+                cell arrayHeads = null();
+                int totalSize = (length * 32);
+                int i = 0;
+                arrayHeads~dict_set_int_cell(0, encode_offset(length));
+                if ((~ is_all_static)) {
+                    cell itemTails = null();
+                    int next_item_offset = totalSize;
+                    var (k, item_cell, has_next) = dict_min_int_cell(items, 257);
+                    while (has_next) {
+                        arrayHeads~dict_set_int_cell((1 + i), encode_offset(next_item_offset));
+                        cell tuple_values = get_tuple_values(item_cell);
+                        var (data, size) = encode(tuple_values, tuple_types, tuples);
+                        itemTails~dict_set_int_cell(i, data);
+                        next_item_offset = next_item_offset + size;
+                        totalSize = totalSize + size;
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(items, 257, k);
+                    }
+                    cell tails_plain_list = prepare_linked_list(itemTails);
+                    (k, item_cell, has_next) = dict_min_int_cell(tails_plain_list, 257);
+                    while (has_next) {
+                        arrayHeads~dict_set_int_cell((i + 1), item_cell);
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(tails_plain_list, 257, k);
+                    }
+                } else {
+                    var (k, item_cell, has_next) = dict_min_int_cell(items, 257);
+                    while (has_next) {
+                        cell tuple_values = get_tuple_values(item_cell);
+                        var (data, size) = encode(tuple_values, tuple_types, tuples);
+                        arrayHeads~dict_set_int_cell((i + 1), data);
+                        totalSize = totalSize + size;
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(items, 257, k);
+                    }
+                    arrayHeads = prepare_linked_list(arrayHeads);
+                }
+                cell data_tree = build_linked_list(0, arrayHeads);
+                tails~dict_set_int_cell(i_tails, data_tree);
+                i_tails = i_tails + 1;
+                dynamic_data_offset = dynamic_data_offset + (totalSize + 32);
+            } elseif ((array_modifier == STATICARRAY)) {
+                cell tuple_types = get_tuple_types(base_type, tuples);
+                int is_all_static = check_tuple_is_all_static(tuple_types, tuples);
+                if ((~ is_all_static)) {
+                    heads~dict_set_int_cell(i_heads, encode_offset(dynamic_data_offset));
+                    var (items, length) = get_array_of_items(value);
+                    cell arrayHeads = null();
+                    cell itemTails = null();
+                    int totalSize = (length * 32);
+                    int next_item_offset = totalSize;
+                    int i = 0;
+                    var (k, item_cell, has_next) = dict_min_int_cell(items, 257);
+                    while (has_next) {
+                        arrayHeads~dict_set_int_cell(i, encode_offset(next_item_offset));
+                        cell tuple_values = get_tuple_values(item_cell);
+                        var (data, size) = encode(tuple_values, tuple_types, tuples);
+                        itemTails~dict_set_int_cell(i, data);
+                        next_item_offset = next_item_offset + size;
+                        totalSize = totalSize + size;
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(items, 257, k);
+                    }
+                    cell tails_plain_list = prepare_linked_list(itemTails);
+                    (k, item_cell, has_next) = dict_min_int_cell(tails_plain_list, 257);
+                    while (has_next) {
+                        arrayHeads~dict_set_int_cell(i, item_cell);
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(tails_plain_list, 257, k);
+                    }
+                    cell data_tree = build_linked_list(0, arrayHeads);
+                    tails~dict_set_int_cell(i_tails, data_tree);
+                    i_tails = i_tails + 1;
+                    dynamic_data_offset = dynamic_data_offset + totalSize;
+                } else {
+                    var (items, length) = get_array_of_items(value);
+                    cell arrayHeads = null();
+                    int totalSize = (length * 32);
+                    int i = 0;
+                    var (k, item_cell, has_next) = dict_min_int_cell(items, 257);
+                    while (has_next) {
+                        cell tuple_values = get_tuple_values(item_cell);
+                        var (data, size) = encode(tuple_values, tuple_types, tuples);
+                        arrayHeads~dict_set_int_cell(i, data);
+                        totalSize = totalSize + size;
+                        i = i + 1;
+                        (k, item_cell, has_next) = dict_next_int_cell(items, 257, k);
+                    }
+                    cell data_tree = build_linked_list(0, arrayHeads);
+                    heads~dict_set_int_cell(i_heads, data_tree);
+                    dynamic_data_offset = dynamic_data_offset + totalSize;
+                }
+            } else {
+                cell tuple_types = get_tuple_types(typ, tuples);
+                cell tuple_values = get_tuple_values(value);
+                int is_all_static = check_tuple_is_all_static(tuple_types, tuples);
+                if (is_all_static) {
+                    var (data, size) = encode(tuple_values, tuple_types, tuples);
+                    heads~dict_set_int_cell(i_heads, data);
+                } else {
+                    var (data, size) = encode(tuple_values, tuple_types, tuples);
+                    heads~dict_set_int_cell(i_heads, encode_offset(dynamic_data_offset));
+                    tails~dict_set_int_cell(i_tails, data);
+                    dynamic_data_offset = dynamic_data_offset + size;
+                    i_tails = i_tails + 1;
+                }
+            }
+        } else {;; Variable type (string, array, bytes, etc.)
+            heads~dict_set_int_cell(i_heads, encode_offset(dynamic_data_offset)); ;; store pointer to start of dynamic data
+            if (( (is_dynamic_single(base_type, array_modifier)) ? (true) : (is_dynamic_array(base_type, array_modifier)) )) {
+                var (data, size) = (( ((base_type == BYTESD)) ? (true) : ((base_type == STRING)) ) ? encode_string_or_bytes(value) : encode_dynamic_array(value));
+                tails~dict_set_int_cell(i_tails, data); ;; store dynamic cell (linked list tree)
+                i_tails = i_tails + 1;
+                dynamic_data_offset = dynamic_data_offset + size;
+            } elseif (is_dynamic_static_array(base_type, array_modifier)) {
+                cell mm = null();
+                mm~dict_set_int_cell(0, value);
+                cell tt = null();
+                tt~dict_set_int_int(0, STRING);
+                var (data, size) = encode(mm, tt, null());
+                tails~dict_set_int_cell(i_tails, data);
+                i_tails = i_tails + 1;
+                dynamic_data_offset = dynamic_data_offset + size;
+            } elseif (is_dynamic_dynamic_array(base_type, array_modifier)) {
+                var (data, size) = encode_dynamic_string_or_bytes_array(value);
+                tails~dict_set_int_cell(i_tails, data);
+                i_tails = i_tails + 1;
+                dynamic_data_offset = dynamic_data_offset + size;
+            }
+        }
+        i_heads = i_heads + 1;
+    }
+    cell tails_plain_list = prepare_linked_list(tails);
+    var (key, val, has_next) = dict_min_int_cell(tails_plain_list, 257);
+    while (has_next) {
+        heads~dict_set_int_cell(i_heads, val);
+        i_heads = i_heads + 1;
+        (key, val, has_next) = dict_next_int_cell(tails_plain_list, 257, key);
+    }
+    cell allTree = build_linked_list(0, heads);
+    return (allTree, dynamic_data_offset);
+}
